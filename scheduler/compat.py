@@ -14,6 +14,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from astrbot.core.provider.entities import ProviderType
+from astrbot.core.session_overrides import PROVIDER_PATHS, get_overrides
 
 logger = logging.getLogger("astrbot_plugin_model_morph")
 
@@ -173,8 +174,10 @@ def get_session_meta(event) -> dict:
     message_str = getattr(event, "message_str", "") or ""
     at_bot = False
     try:
-        if hasattr(event, "is_at_or_wake_command"):
-            at_bot = bool(event.is_at_or_wake_command())
+        # v4.30.5 sets is_at_or_wake_command as a plain bool attribute on
+        # AstrMessageEvent in the waking stage (it is no longer a method).
+        if isinstance(getattr(event, "is_at_or_wake_command", False), bool):
+            at_bot = bool(event.is_at_or_wake_command)
     except Exception:  # noqa: BLE001 - @ 判断失败视为未 @
         at_bot = False
     is_group = bool(group_id)
@@ -237,11 +240,12 @@ def get_current_provider_id(context, umo: str) -> str | None:
 
 
 async def get_session_provider_preference(context, umo: str) -> str | None:
-    """读取会话级聊天 Provider 偏好（``provider_perf_chat_completion``）。
+    """读取会话级聊天 Provider 偏好（``session_overrides`` 中的新覆盖键）。
 
-    该偏好由 ``/provider`` 指令与插件的 ``set_provider`` 写入（umo 作用域的
-    shared_preferences 存储）。webchat（web 前端）场景下，前端每条消息携带的
-    ``selected_provider`` extra 会覆盖该存储，因此 main.py 在
+    该偏好由 ``/provider`` 指令与插件的 ``set_provider`` 通过
+    ``update_overrides(umo, {PROVIDER_PATHS["chat_completion"]: provider_id})`` 写入
+    （v4.30.5 会话绑定存储）。webchat（web 前端）场景下，前端每条消息携带的
+    ``selected_provider`` extra 会优先于会话配置，因此 main.py 在
     ``on_waiting_llm_request`` 中把它回灌到事件 extra，保证手动 /provider 切换生效。
 
     Args:
@@ -252,9 +256,8 @@ async def get_session_provider_preference(context, umo: str) -> str | None:
         会话级 Provider id；无偏好 / 读取异常返回 None（不抛出）。
     """
     try:
-        from astrbot.core import sp
-
-        value = await sp.session_get(umo, "provider_perf_chat_completion", None)
+        overrides = await get_overrides(umo)
+        value = overrides.get(PROVIDER_PATHS["chat_completion"])
         if isinstance(value, str) and value:
             return value
         return None

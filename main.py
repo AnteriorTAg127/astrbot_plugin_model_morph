@@ -307,8 +307,9 @@ class ModelMorph(Star):
 
             # v0.1.10：webchat（web 前端）每条消息都会携带非空 selected_provider
             # （前端模型下拉的选择存 localStorage，随消息发出），AstrBot 的
-            # _select_provider 会优先采用该 extra，导致 umo 会话存储（/provider 指令
-            # 与插件 set_provider 写入的 provider_perf_chat_completion）永远不被读取，
+            # select_provider 会优先采用该 extra，导致会话覆盖（/provider 指令
+            # 与插件 set_provider 写入的 session_overrides:
+            # agent.config.model.provider_id）永远不被读取，
             # 表现为「插件自动切换与 /provider 手动切换都无效」。这里把最终决策（或
             # 会话偏好）回灌到 selected_provider，让本消息真正使用期望的 Provider。
             decided = getattr(trace, "final_provider_id", None)
