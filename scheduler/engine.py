@@ -109,7 +109,7 @@ class SchedulerEngine:
             rules: 规则引擎（条件评估）。
             lifecycles: 生命周期引擎（阶段推演）。
             slog: 调度日志（环形缓冲）。
-            adapter: 兼容运行时的适配器，需提供 ``provider_ids()`` / ``is_local()`` /
+            adapter: 兼容运行时的适配器，需提供 ``provider_ids()`` / ``is_local(umo)`` /
                 ``get_timezone()`` / ``async get_conversation_id(umo)`` /
                 ``async set_provider(id, umo)`` / ``current_provider_id(umo)`` / ``now()``。
             logger: 日志记录器；缺省时使用插件命名空间的 logging 记录器。
@@ -170,8 +170,8 @@ class SchedulerEngine:
                 trace.reason = "调度器已禁用"
                 return self._finish(trace, t0, debug, umo)
 
-            # 2. 第三方 Agent Runner → 本地调度无效
-            if not self._adapter.is_local():
+            # 2. Third-party / unavailable Agent runtime -> local scheduling无效
+            if not self._adapter.is_local(umo):
                 trace.skipped_reason = "third_party_runner"
                 trace.reason = "第三方 Agent Runner，跳过本地调度"
                 return self._finish(trace, t0, debug, umo)

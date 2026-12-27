@@ -62,26 +62,54 @@ def get_provider_info_list(context) -> list[dict]:
     return result
 
 
-def is_local_agent_runner(context) -> bool:
-    """判断当前是否使用本地 agent runner（local）而非第三方（dify/coze 等）执行。
+# v4.30.5 agent.runtime values that execute through the local AstrBot runtime.
+# All other runtime names (dify / coze / dashscope / deerflow / unknown) are
+# third-party or unavailable paths where local provider scheduling does not apply.
+_LOCAL_AGENT_RUNTIMES = frozenset({"astrbot", "local"})
+
+
+def is_local_agent_runner(context, umo: str | None = None) -> bool:
+    """Decide whether the effective agent runtime is the local AstrBot runtime.
+
+    Mirrors ``AgentRequestSubStage.process`` in AstrBot v4.30.5, which reads
+    ``agent.runtime`` from the session's effective config via
+    ``context.get_config(umo=...)`` and defaults to ``"astrbot"`` only when the
+    key is absent. Legacy ``provider_settings.agent_runner_type`` is ignored:
+    it was removed from runtime dispatch by the config migration.
 
     Args:
-        context: 插件 Context（需有 ``get_config()`` 方法）。
+        context: Plugin Context (needs ``get_config(umo=...)`` or ``get_config()``).
+        umo: Unified message origin of the session; omit for the default profile.
 
     Returns:
-        ``True`` 表示本地 runner，可进行本地 Provider 调度；读取配置异常时默认返回 True。
+        ``True`` only for a known local runtime; ``False`` for third-party,
+        unknown, or unreadable configuration so the plugin never interferes
+        with a runtime it does not control.
     """
     try:
-        cfg = context.get_config()
-        return (
-            cfg.get("provider_settings", {}).get("agent_runner_type", "local")
-            == "local"
-        )
-    except Exception:  # noqa: BLE001 - 异常兜底默认 local
+        get_config = context.get_config
+        try:
+            cfg = get_config(umo=umo) if umo else get_config()
+        except TypeError:
+            # Minimal test doubles / older Context exposing get_config() only.
+            cfg = get_config()
+        agent_cfg = cfg.get("agent") if hasattr(cfg, "get") else None
+        if not isinstance(agent_cfg, dict):
+            # No agent section: host defaults to "astrbot" (local).
+            return True
+        if "runtime" not in agent_cfg:
+            # legacy provider_settings.agent_runner_type is no longer dispatched.
+            return True
+        runtime = agent_cfg.get("runtime")
+        if not isinstance(runtime, str):
+            return False
+        return runtime.strip().lower() in _LOCAL_AGENT_RUNTIMES
+    except Exception:  # noqa: BLE001 - fail closed on config read errors
         logger.warning(
-            "compat.is_local_agent_runner: 读取配置失败，默认视为 local", exc_info=True
+            "compat.is_local_agent_runner: failed to read config, assuming non-local",
+            exc_info=True,
         )
-        return True
+        return False
 
 
 def _parse_zone(name: str) -> ZoneInfo:
@@ -303,9 +331,9 @@ class RuntimeAdapter:
                 ids.add(item["id"])
         return ids
 
-    def is_local(self) -> bool:
-        """判断是否本地 agent runner（可能是第三方，不支持本地调度）。"""
-        return is_local_agent_runner(self._context)
+    def is_local(self, umo: str | None = None) -> bool:
+        """Check the effective agent runtime for the session (local only)."""
+        return is_local_agent_runner(self._context, umo=umo)
 
     def get_timezone(self) -> ZoneInfo:
         """当前调度时区（按 settings）。"""
