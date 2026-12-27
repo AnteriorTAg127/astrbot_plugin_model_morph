@@ -28,8 +28,8 @@
 
 ## 支持版本
 
-- **AstrBot >= 4.27.0, <5**（开发与验证基准：4.27.2）
-- 核心依赖两个官方接口：`@filter.on_waiting_llm_request` 事件钩子与 `ProviderManager.set_provider(provider_id, CHAT_COMPLETION, umo)` 会话隔离机制（与 `/provider` 命令同款，v4.x 均存在）。全部兼容性封装位于 `scheduler/compat.py`。
+- **AstrBot >= 4.30.5, <5**（开发与验证基准：4.30.5）
+- 核心依赖官方接口：`@filter.on_waiting_llm_request` 事件钩子、`ProviderManager.set_provider(provider_id, CHAT_COMPLETION, umo)` 会话隔离机制（与 `/provider` 命令同款），以及 v4.30.0 引入的 `astrbot.core.session_overrides` / `astrbot.core.astr_agent_runtime.tool_executor`。由于模块级硬依赖这些 API，低于 4.30.5 的宿主无法通过版本校验，无旧版降级路径；全部兼容性封装位于 `scheduler/compat.py`。
 
 ## 核心概念
 

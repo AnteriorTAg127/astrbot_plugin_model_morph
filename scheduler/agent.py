@@ -23,6 +23,7 @@ from typing import Any
 
 from astrbot.api import logger
 from astrbot.core.agent.hooks import BaseAgentRunHooks
+from astrbot.core.agent.events import TurnStatus
 from astrbot.core.agent.message import Message
 from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
@@ -876,11 +877,25 @@ async def run_web_agent_stream(context, tc: ToolContext, messages, chat_provider
         # acc_text：已下发正文的真实累计（done.reply 用它，保证多轮正文不丢失）；
         # seen_message_ids / streamed_message_ids：用 message.completed 权威快照补齐
         # 未以 text.delta 形式发出的正文，并避免重复下发已流式输出的正文。
+        # acc_text 会把多轮工具调用前的旁白与最终回复合并为一条 assistant 消息
+        # （与单条 message.completed 语义不同，但保证前端已渲染文本完整持久化）。
+        # failed/cancelled 或最终 LLM 响应 role="err" 视为失败：不产出 done 帧，
+        # 由调用方跳过 assistant 持久化（避免半截答案或英文错误串写入会话）。
         acc_text = ""
         seen_message_ids: set[str] = set()
         streamed_text_by_msg: dict[str, str] = {}
+        turn_failed = False
+        failure_message = ""
         async for resp in agent_runner.step_until_done(max_step=30):
             rtype = getattr(resp, "type", "")
+            if rtype == "message.completed":
+                status = getattr(resp, "status", None)
+                if status != TurnStatus.COMPLETED:
+                    turn_failed = True
+                    if not failure_message:
+                        failure_message = (
+                            f"Agent turn {getattr(status, 'value', status)}"
+                        )
             if rtype == "text.delta":
                 delta = getattr(resp, "text", "") or ""
                 if delta:
@@ -909,7 +924,7 @@ async def run_web_agent_stream(context, tc: ToolContext, messages, chat_provider
                     missing = (
                         full_text[len(sent_text) :]
                         if full_text.startswith(sent_text)
-                        else ""
+                        else full_text
                     )
                     if missing:
                         acc_text += missing
@@ -930,9 +945,20 @@ async def run_web_agent_stream(context, tc: ToolContext, messages, chat_provider
                     }
                 # 取不到 tool 信息时跳过该帧（不影响后续）。
 
+        llm_resp = agent_runner.get_final_llm_resp()
+        if turn_failed or (
+            llm_resp is not None and getattr(llm_resp, "role", "") == "err"
+        ):
+            err_text = (
+                (llm_resp.completion_text if llm_resp is not None else "")
+                or failure_message
+                or "Agent 执行失败"
+            )
+            yield {"type": "error", "message": err_text}
+            return
+
         # 结束：优先用流式累积正文（覆盖多轮工具调用前的解释文本，保证与前端
         # 已渲染内容一致且会话持久化完整）；无正文时回退 final llm resp。
-        llm_resp = agent_runner.get_final_llm_resp()
         reply = acc_text or (
             (llm_resp.completion_text if llm_resp is not None else "")
             or "（未产生回复）"

@@ -63,9 +63,10 @@ def get_provider_info_list(context) -> list[dict]:
 
 
 # v4.30.5 agent.runtime values that execute through the local AstrBot runtime.
-# All other runtime names (dify / coze / dashscope / deerflow / unknown) are
-# third-party or unavailable paths where local provider scheduling does not apply.
-_LOCAL_AGENT_RUNTIMES = frozenset({"astrbot", "local"})
+# Host dispatch (AgentRequestSubStage.process) looks up agent.runtime by exact key
+# in ctx.agent_runtimes (normally "astrbot"); all other names (including the
+# legacy "local" runner type) are third-party or unavailable paths.
+_LOCAL_AGENT_RUNTIMES = frozenset({"astrbot"})
 
 
 def is_local_agent_runner(context, umo: str | None = None) -> bool:
@@ -103,7 +104,7 @@ def is_local_agent_runner(context, umo: str | None = None) -> bool:
         runtime = agent_cfg.get("runtime")
         if not isinstance(runtime, str):
             return False
-        return runtime.strip().lower() in _LOCAL_AGENT_RUNTIMES
+        return runtime in _LOCAL_AGENT_RUNTIMES
     except Exception:  # noqa: BLE001 - fail closed on config read errors
         logger.warning(
             "compat.is_local_agent_runner: failed to read config, assuming non-local",

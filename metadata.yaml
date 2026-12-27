@@ -6,4 +6,4 @@ author: ModelMorph # 作者
 repo: https://github.com/AnteriorTAg127/astrbot_plugin_model_morph # 插件的仓库地址
 
 # AstrBot 版本约束（PEP 440，不加 v 前缀）。不满足时插件被阻止加载。
-astrbot_version: ">=4.27.0,<5"
+astrbot_version: ">=4.30.5,<5"
