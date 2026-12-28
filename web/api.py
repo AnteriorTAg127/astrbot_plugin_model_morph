@@ -1446,7 +1446,8 @@ async def _web_agent_task(
                     }
                 )
             elif ev.get("type") == "error":
-                # 出错：不写半截 assistant，直接结束（error 帧已在上方入队一次）。
+                # 出错：error 帧入队一次（终止前端 SSE 等待），不写半截 assistant。
+                queue.put_nowait(ev)
                 _audit(
                     plugin,
                     "agent_chat",

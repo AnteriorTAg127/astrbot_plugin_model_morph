@@ -758,7 +758,8 @@ async def run_web_agent(context, tc: ToolContext, messages, chat_provider_id) ->
         chat_provider_id: 使用的聊天 Provider id。
 
     Returns:
-        ``{"reply": 文本, "pending": tc.pending.get()}``；异常时返回 ``{"error": str(e)}``。
+        ``{"reply": 文本, "pending": tc.pending.get()}``；最终 LLM 响应为 ``role="err"``
+        或发生异常时返回 ``{"error": str}``，由调用方拒绝并避免把错误串持久化。
     """
     try:
         tc.source = "web_agent"
@@ -783,6 +784,15 @@ async def run_web_agent(context, tc: ToolContext, messages, chat_provider_id) ->
             max_steps=30,
             agent_context=agent_context,
         )
+        if llm_resp is not None and getattr(llm_resp, "role", "") == "err":
+            logger.warning(
+                "agent: run_web_agent 失败 (role=err): %s",
+                getattr(llm_resp, "completion_text", "") or "",
+            )
+            return {
+                "error": "模型调用失败，请稍后重试或更换模型。",
+                "pending": tc.pending.get(),
+            }
         return {
             "reply": llm_resp.completion_text or "（未产生回复）",
             "pending": tc.pending.get(),
