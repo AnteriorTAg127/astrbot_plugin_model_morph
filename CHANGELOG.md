@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.0.5] - 2026-12-28
+
+### Changed
+
+- **AstrBot 版本下限修正为 `>=4.30.0,<5`**：以真实 `v4.30.0` tag 树验证 `astrbot.core.session_overrides`、`astrbot.core.astr_agent_runtime.tool_executor`、`TurnStatus` 与流式 API 均可用；`main.py` 在导入阶段提前做版本检查，旧版宿主直接给出清晰升级提示而非 `ModuleNotFoundError`，`scheduler/compat.py` 延迟导入 `session_overrides`。
+- **Agent 运行时精确匹配**：`_LOCAL_AGENT_RUNTIMES` 仅保留精确键 `"astrbot"`，移除无效的 `"local"` 别名与大小写/空白归一化，与宿主 `agent_request.py` 的精确查找一致。
+
+### Fixed
+
+- **Web AI 助手 SSE 失败/取消语义**：`run_web_agent_stream` 检查 `MessageCompleted.status` 与最终 `LLMResponse.role == "err"`，失败时只发 `{"type": "error"}` 并中止，不再把半截答案或宿主英文 `"All chat models failed: ..."` 持久化为 assistant 回复；错误提示由前端本地化（并兼容旧文案），`web/api.py` 去重 error 帧入队。
+- **非前缀快照重复下发**：`message.completed` 快照与已流式文本不一致时发 `{"type": "replace"}` 替换前端展示文本，`done.reply` 与展示一致；前缀场景仍只补发增量。
+
 ## [1.0.4] - 2026-08-23
 
 ### Fixed

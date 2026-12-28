@@ -23,13 +23,16 @@ from typing import Any
 
 from astrbot.api import logger
 from astrbot.core.agent.hooks import BaseAgentRunHooks
+from astrbot.core.agent.events import TurnStatus
 from astrbot.core.agent.message import Message
 from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
 from astrbot.core.agent.tool import FunctionTool, ToolExecResult, ToolSet
-from astrbot.core.astr_agent_context import AgentContextWrapper, AstrAgentContext
-from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
-from astrbot.core.message.components import Json, Plain
+from astrbot.core.astr_agent_runtime.context import (
+    AgentContextWrapper,
+    AstrAgentContext,
+)
+from astrbot.core.astr_agent_runtime.tool_executor import FunctionToolExecutor
 from astrbot.core.provider.entities import ProviderRequest
 from astrbot.core.utils.astrbot_path import get_astrbot_system_tmp_path
 from pydantic import Field
@@ -755,7 +758,8 @@ async def run_web_agent(context, tc: ToolContext, messages, chat_provider_id) ->
         chat_provider_id: 使用的聊天 Provider id。
 
     Returns:
-        ``{"reply": 文本, "pending": tc.pending.get()}``；异常时返回 ``{"error": str(e)}``。
+        ``{"reply": 文本, "pending": tc.pending.get()}``；最终 LLM 响应为 ``role="err"``
+        或发生异常时返回 ``{"error": str}``，由调用方拒绝并避免把错误串持久化。
     """
     try:
         tc.source = "web_agent"
@@ -780,6 +784,15 @@ async def run_web_agent(context, tc: ToolContext, messages, chat_provider_id) ->
             max_steps=30,
             agent_context=agent_context,
         )
+        if llm_resp is not None and getattr(llm_resp, "role", "") == "err":
+            logger.warning(
+                "agent: run_web_agent 失败 (role=err): %s",
+                getattr(llm_resp, "completion_text", "") or "",
+            )
+            return {
+                "error": "模型调用失败，请稍后重试或更换模型。",
+                "pending": tc.pending.get(),
+            }
         return {
             "reply": llm_resp.completion_text or "（未产生回复）",
             "pending": tc.pending.get(),
@@ -793,21 +806,19 @@ async def run_web_agent_stream(context, tc: ToolContext, messages, chat_provider
     """SSE 配置 Agent 流式生成器：产出统一的中文可序列化 dict 事件流。
 
     镜像 ``Context.tool_loop_agent`` 的装配流程（``ToolLoopAgentRunner`` + streaming=True），
-    逐个消费 ``step_until_done(max_step=30)`` 产出的 ``AgentResponse`` 帧并转成事件 dict。
+    逐个消费 ``step_until_done(max_step=30)`` 产出的 ``RunnerEventPayload`` 帧并转成事件 dict。
     每个事件 dict 由调用方（web/api.py）负责序列化为 SSE ``data: <json>\\n\\n``。
 
     事件帧类型与字段（与 ``GET agent/chat/stream`` 的契约完全一致）：
     - ``{"type": "meta", ...}``：由调用方注入（本生成器不产出）。
-    - ``{"type": "delta", "text": str}``：``streaming_delta`` 帧中正文 Plain 文本的*增量*。
-      多个 ``streaming_delta`` 帧可能重复携带**累计**文本（Provider 流式 chunk 常用累计法），
-      故按 deerflow runner 的 ``prev_text_for_streaming`` 模式：若新完整文本以已发文本为前缀，
-      只下发 ``新文本[len(已发):]`` 增量；否则整段下发。``reasoning``（chain type=="reasoning"）
-      帧的思考文本跳过、不与正文混流，避免思考过程污染回复。
-    - ``{"type": "tool", "name": str, "args": ...}``：工具调用提示帧。chain type=="tool_call"
-      时从 ``Json`` 组件取 ``name`` / ``args`` 下发，供前端显示「正在使用工具 xxx」；若取不到
+    - ``{"type": "delta", "text": str}``：``text.delta`` 帧中的正文文本增量。
+      ``reasoning.delta`` 的思考文本跳过、不与正文混流，避免思考过程污染回复；
+      ``message.completed`` 的正文快照仅用于校正累计正文（不重复下发已有 delta）。
+    - ``{"type": "tool", "name": str, "args": ...}``：工具调用提示帧。``tool.started``
+      事件取 ``name`` / ``arguments`` 下发，供前端显示「正在使用工具 xxx」；若取不到
       跳过该帧，不影响 delta / done / error。
     - ``{"type": "done", "reply": str}``：结束帧，含最终完整回复
-      （``runner.get_final_llm_resp().completion_text``）。
+       （``runner.get_final_llm_resp().completion_text``）。
     - ``{"type": "error", "message": str}``：异常兜底帧。任何异常（含 reset / step 失败）都
       产出一帧 error 后结束，**绝不向调用方抛出**。
 
@@ -873,85 +884,136 @@ async def run_web_agent_stream(context, tc: ToolContext, messages, chat_provider
         )
 
         # 逐帧消费，转成统一事件流。
-        # prev_text：上一帧的完整正文（兼容「累计式」provider chunk，作增量基准）；
-        # acc_text：已下发正文的真实累计（done.reply 用它，保证多轮正文不丢失）。
-        prev_text = ""
+        # acc_text：已下发正文的真实累计（done.reply 用它，保证多轮正文不丢失）；
+        # seen_message_ids / streamed_message_ids：用 message.completed 权威快照补齐
+        # 未以 text.delta 形式发出的正文，并避免重复下发已流式输出的正文。
+        # acc_text 会把多轮工具调用前的旁白与最终回复合并为一条 assistant 消息
+        # （与单条 message.completed 语义不同，但保证前端已渲染文本完整持久化）。
+        # failed/cancelled 或最终 LLM 响应 role="err" 视为失败：不产出 done 帧，
+        # 由调用方跳过 assistant 持久化（避免半截答案或英文错误串写入会话）。
+        # replace_text：快照与已流式文本不一致时，下发替换帧让前端用权威全文覆盖
+        # 已显示文本（而非追加），避免 "ab" + "XY" 拼成 "abXY"。
         acc_text = ""
+        seen_message_ids: set[str] = set()
+        streamed_text_by_msg: dict[str, str] = {}
+        replace_text = ""
+        turn_failed = False
+        failure_message = ""
         async for resp in agent_runner.step_until_done(max_step=30):
             rtype = getattr(resp, "type", "")
-            data = getattr(resp, "data", None) or {}
-            chain = data.get("chain") if isinstance(data, dict) else None
-            if rtype == "streaming_delta":
-                # 跳过 reasoning（思考过程），仅处理正文 Plain 增量。
-                if chain is not None and chain.type == "reasoning":
-                    continue
-                full_text = _extract_plain_text(chain)
-                if not full_text:
-                    continue
-                if full_text.startswith(prev_text):
-                    delta = full_text[len(prev_text) :]
-                else:
-                    delta = full_text if full_text != prev_text else ""
-                prev_text = full_text
+            if rtype == "message.completed":
+                status = getattr(resp, "status", None)
+                if status != TurnStatus.COMPLETED:
+                    turn_failed = True
+                    if not failure_message:
+                        failure_message = (
+                            f"Agent turn {getattr(status, 'value', status)}"
+                        )
+            if rtype == "text.delta":
+                delta = getattr(resp, "text", "") or ""
                 if delta:
+                    msg_key = getattr(resp, "message_id", "") or "__anonymous__"
+                    streamed_text_by_msg[msg_key] = (
+                        streamed_text_by_msg.get(msg_key, "") + delta
+                    )
                     acc_text += delta
                     yield {"type": "delta", "text": delta}
-            elif rtype == "tool_call" or (
-                chain is not None and chain.type == "tool_call"
-            ):
-                tool_info = _extract_tool_call(chain)
-                if tool_info:
+            elif rtype == "reasoning.delta":
+                # 跳过 reasoning（思考过程），不与正文混流。
+                continue
+            elif rtype == "message.completed":
+                message_id = getattr(resp, "message_id", "")
+                if message_id:
+                    if message_id in seen_message_ids:
+                        continue
+                    seen_message_ids.add(message_id)
+                full_text = _extract_plain_output(getattr(resp, "content", None))
+                if not full_text:
+                    continue
+                # 已通过 text.delta 流式发出的正文不再重复下发，但仍纳入 done.reply。
+                msg_key = message_id or "__anonymous__"
+                sent_text = streamed_text_by_msg.get(msg_key, "")
+                if sent_text:
+                    if full_text.startswith(sent_text):
+                        missing = full_text[len(sent_text) :]
+                        if missing:
+                            acc_text += missing
+                            streamed_text_by_msg[msg_key] = full_text
+                            yield {"type": "delta", "text": missing}
+                    elif full_text != sent_text:
+                        # 非前缀快照：权威全文与流式文本分叉，替换前端展示文本。
+                        replace_text = full_text
+                        acc_text += full_text[len(sent_text) :]
+                        streamed_text_by_msg[msg_key] = full_text
+                        yield {"type": "replace", "text": full_text}
+                else:
+                    acc_text += full_text
+                    streamed_text_by_msg[msg_key] = full_text
+                    yield {"type": "delta", "text": full_text}
+            elif rtype == "tool.started":
+                name = getattr(resp, "name", "")
+                args = getattr(resp, "arguments", {})
+                if name:
                     yield {
                         "type": "tool",
-                        "name": tool_info.get("name", ""),
-                        "args": tool_info.get("args", {}),
+                        "name": str(name),
+                        "args": args if isinstance(args, dict) else {},
                     }
                 # 取不到 tool 信息时跳过该帧（不影响后续）。
 
+        llm_resp = agent_runner.get_final_llm_resp()
+        if turn_failed or (
+            llm_resp is not None and getattr(llm_resp, "role", "") == "err"
+        ):
+            reason = (
+                getattr(llm_resp, "completion_text", "") if llm_resp is not None else ""
+            )
+            detail = reason or failure_message or ""
+            # 仅记录宿主原始错误到日志；前端展示本地化文案，不透传英文异常串。
+            logger.warning(
+                "agent: run_web_agent_stream 失败 (status=%s, role=%s): %s",
+                failure_message or "completed",
+                getattr(llm_resp, "role", None) if llm_resp is not None else None,
+                detail,
+            )
+            user_message = (
+                "模型调用失败，请稍后重试或更换模型。"
+                if "All chat models failed" in reason
+                else ""
+            )
+            yield {"type": "error", "message": user_message}
+            return
+
         # 结束：优先用流式累积正文（覆盖多轮工具调用前的解释文本，保证与前端
         # 已渲染内容一致且会话持久化完整）；无正文时回退 final llm resp。
-        llm_resp = agent_runner.get_final_llm_resp()
-        reply = acc_text or (
-            (llm_resp.completion_text if llm_resp is not None else "")
-            or "（未产生回复）"
+        reply = (
+            replace_text
+            or acc_text
+            or (
+                (llm_resp.completion_text if llm_resp is not None else "")
+                or "（未产生回复）"
+            )
         )
         yield {"type": "done", "reply": reply}
     except Exception as exc:  # noqa: BLE001 - 流式处理异常兜底，产出 error 帧结束
         logger.error("agent: run_web_agent_stream 异常: %s", exc)
         try:
-            yield {"type": "error", "message": str(exc)}
+            yield {"type": "error", "message": ""}
         except Exception:  # noqa: BLE001 - 极端情况下游已断开，静默结束
             logger.warning(
                 "agent: run_web_agent_stream 产出 error 帧失败（下游已断开）"
             )
 
 
-def _extract_plain_text(chain) -> str:
-    """从 MessageChain 提取 Plain 组件的拼接文本；chain 为空或非链返回空串。"""
+def _extract_plain_output(content) -> str:
+    """从 MessageCompleted.content 提取 PlainOutput 的拼接文本；无正文返回空串。"""
     try:
-        if chain is None:
+        from astrbot.core.agent.output import PlainOutput
+
+        if not content:
             return ""
-        parts = []
-        for comp in chain.chain or []:
-            if isinstance(comp, Plain) and getattr(comp, "text", None):
-                parts.append(str(comp.text))
-        return "".join(parts)
+        return "".join(
+            part.text for part in content if isinstance(part, PlainOutput) and part.text
+        )
     except Exception:  # noqa: BLE001 - 组件解析失败视为无文本
         return ""
-
-
-def _extract_tool_call(chain) -> dict | None:
-    """从 tool_call 类型的 MessageChain 提取 {name, args}；取不到返回 None。"""
-    try:
-        if chain is None:
-            return None
-        for comp in chain.chain or []:
-            if isinstance(comp, Json) and isinstance(comp.data, dict):
-                data = comp.data
-                name = data.get("name")
-                if name:
-                    args = data.get("args") or {}
-                    return {"name": str(name), "args": args}
-        return None
-    except Exception:  # noqa: BLE001 - 解析失败不产出 tool 帧
-        return None

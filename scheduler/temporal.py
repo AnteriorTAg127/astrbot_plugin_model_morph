@@ -543,7 +543,7 @@ class TemporalEngine:
     def list_(self, only_enabled: bool = False) -> list[dict]:
         """返回全部规则，按 priority 降序（同优先级保持存储顺序）。"""
         rules = self._rules_normalized()
-        ordered = sorted(rules, key=lambda r: (r.get("priority", 0) or 0), reverse=True)
+        ordered = sorted(rules, key=lambda r: r.get("priority", 0) or 0, reverse=True)
         if only_enabled:
             ordered = [r for r in ordered if r.get("enabled", True)]
         return ordered
@@ -819,7 +819,7 @@ class TemporalEngine:
             hit, _reason = rule_active(rule, now, tz)
             if hit:
                 active.append(rule)
-        active.sort(key=lambda r: (r.get("priority", 0) or 0), reverse=True)
+        active.sort(key=lambda r: r.get("priority", 0) or 0, reverse=True)
         return active
 
     def active_rules(

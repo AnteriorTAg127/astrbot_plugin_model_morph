@@ -5,6 +5,8 @@
 使用的稳定接口：引擎通过注入的 ``RuntimeAdapter`` 访问运行时，从而保持纯逻辑可离线测试。
 
 所有对外函数均为「安全函数」：内部 try/except 兜底，任何异常都返回安全默认值，不向外抛出。
+v4.30.0+ 的 session_overrides 模块仅在真正需要时延迟导入；旧版宿主在插件 import 阶段
+不会先触发 ModuleNotFoundError，而由 main.py 的版本检查给出清晰升级提示。
 """
 
 from __future__ import annotations
@@ -14,6 +16,15 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from astrbot.core.provider.entities import ProviderType
+
+try:
+    from astrbot.core.session_overrides import PROVIDER_PATHS, get_overrides
+except ImportError as exc:  # pragma: no cover - 旧版宿主先 import 后校验版本
+    PROVIDER_PATHS = {}
+    get_overrides = None
+    _SESSION_OVERRIDES_IMPORT_ERROR = exc
+else:
+    _SESSION_OVERRIDES_IMPORT_ERROR = None
 
 logger = logging.getLogger("astrbot_plugin_model_morph")
 
@@ -61,26 +72,55 @@ def get_provider_info_list(context) -> list[dict]:
     return result
 
 
-def is_local_agent_runner(context) -> bool:
-    """判断当前是否使用本地 agent runner（local）而非第三方（dify/coze 等）执行。
+# v4.30.5 agent.runtime values that execute through the local AstrBot runtime.
+# Host dispatch (AgentRequestSubStage.process) looks up agent.runtime by exact key
+# in ctx.agent_runtimes (normally "astrbot"); all other names (including the
+# legacy "local" runner type) are third-party or unavailable paths.
+_LOCAL_AGENT_RUNTIMES = frozenset({"astrbot"})
+
+
+def is_local_agent_runner(context, umo: str | None = None) -> bool:
+    """Decide whether the effective agent runtime is the local AstrBot runtime.
+
+    Mirrors ``AgentRequestSubStage.process`` in AstrBot v4.30.5, which reads
+    ``agent.runtime`` from the session's effective config via
+    ``context.get_config(umo=...)`` and defaults to ``"astrbot"`` only when the
+    key is absent. Legacy ``provider_settings.agent_runner_type`` is ignored:
+    it was removed from runtime dispatch by the config migration.
 
     Args:
-        context: 插件 Context（需有 ``get_config()`` 方法）。
+        context: Plugin Context (needs ``get_config(umo=...)`` or ``get_config()``).
+        umo: Unified message origin of the session; omit for the default profile.
 
     Returns:
-        ``True`` 表示本地 runner，可进行本地 Provider 调度；读取配置异常时默认返回 True。
+        ``True`` only for a known local runtime; ``False`` for third-party,
+        unknown, or unreadable configuration so the plugin never interferes
+        with a runtime it does not control.
     """
     try:
-        cfg = context.get_config()
-        return (
-            cfg.get("provider_settings", {}).get("agent_runner_type", "local")
-            == "local"
-        )
-    except Exception:  # noqa: BLE001 - 异常兜底默认 local
+        get_config = context.get_config
+        try:
+            cfg = get_config(umo=umo) if umo else get_config()
+        except TypeError:
+            # Minimal test doubles / older Context exposing get_config() only.
+            cfg = get_config()
+        agent_cfg = cfg.get("agent") if hasattr(cfg, "get") else None
+        if not isinstance(agent_cfg, dict):
+            # No agent section: host defaults to "astrbot" (local).
+            return True
+        if "runtime" not in agent_cfg:
+            # legacy provider_settings.agent_runner_type is no longer dispatched.
+            return True
+        runtime = agent_cfg.get("runtime")
+        if not isinstance(runtime, str):
+            return False
+        return runtime in _LOCAL_AGENT_RUNTIMES
+    except Exception:  # noqa: BLE001 - fail closed on config read errors
         logger.warning(
-            "compat.is_local_agent_runner: 读取配置失败，默认视为 local", exc_info=True
+            "compat.is_local_agent_runner: failed to read config, assuming non-local",
+            exc_info=True,
         )
-        return True
+        return False
 
 
 def _parse_zone(name: str) -> ZoneInfo:
@@ -173,8 +213,10 @@ def get_session_meta(event) -> dict:
     message_str = getattr(event, "message_str", "") or ""
     at_bot = False
     try:
-        if hasattr(event, "is_at_or_wake_command"):
-            at_bot = bool(event.is_at_or_wake_command())
+        # v4.30.5 sets is_at_or_wake_command as a plain bool attribute on
+        # AstrMessageEvent in the waking stage (it is no longer a method).
+        if isinstance(getattr(event, "is_at_or_wake_command", False), bool):
+            at_bot = bool(event.is_at_or_wake_command)
     except Exception:  # noqa: BLE001 - @ 判断失败视为未 @
         at_bot = False
     is_group = bool(group_id)
@@ -237,11 +279,12 @@ def get_current_provider_id(context, umo: str) -> str | None:
 
 
 async def get_session_provider_preference(context, umo: str) -> str | None:
-    """读取会话级聊天 Provider 偏好（``provider_perf_chat_completion``）。
+    """读取会话级聊天 Provider 偏好（``session_overrides`` 中的新覆盖键）。
 
-    该偏好由 ``/provider`` 指令与插件的 ``set_provider`` 写入（umo 作用域的
-    shared_preferences 存储）。webchat（web 前端）场景下，前端每条消息携带的
-    ``selected_provider`` extra 会覆盖该存储，因此 main.py 在
+    该偏好由 ``/provider`` 指令与插件的 ``set_provider`` 通过
+    ``update_overrides(umo, {PROVIDER_PATHS["chat_completion"]: provider_id})`` 写入
+    （v4.30.5 会话绑定存储）。webchat（web 前端）场景下，前端每条消息携带的
+    ``selected_provider`` extra 会优先于会话配置，因此 main.py 在
     ``on_waiting_llm_request`` 中把它回灌到事件 extra，保证手动 /provider 切换生效。
 
     Args:
@@ -251,10 +294,14 @@ async def get_session_provider_preference(context, umo: str) -> str | None:
     Returns:
         会话级 Provider id；无偏好 / 读取异常返回 None（不抛出）。
     """
+    if get_overrides is None:
+        raise RuntimeError(
+            "astrbot_plugin_model_morph requires AstrBot >=4.30.0,<5 "
+            "(astrbot.core.session_overrides is unavailable); please upgrade AstrBot."
+        ) from _SESSION_OVERRIDES_IMPORT_ERROR
     try:
-        from astrbot.core import sp
-
-        value = await sp.session_get(umo, "provider_perf_chat_completion", None)
+        overrides = await get_overrides(umo)
+        value = overrides.get(PROVIDER_PATHS["chat_completion"])
         if isinstance(value, str) and value:
             return value
         return None
@@ -300,9 +347,9 @@ class RuntimeAdapter:
                 ids.add(item["id"])
         return ids
 
-    def is_local(self) -> bool:
-        """判断是否本地 agent runner（可能是第三方，不支持本地调度）。"""
-        return is_local_agent_runner(self._context)
+    def is_local(self, umo: str | None = None) -> bool:
+        """Check the effective agent runtime for the session (local only)."""
+        return is_local_agent_runner(self._context, umo=umo)
 
     def get_timezone(self) -> ZoneInfo:
         """当前调度时区（按 settings）。"""
