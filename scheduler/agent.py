@@ -881,9 +881,12 @@ async def run_web_agent_stream(context, tc: ToolContext, messages, chat_provider
         # （与单条 message.completed 语义不同，但保证前端已渲染文本完整持久化）。
         # failed/cancelled 或最终 LLM 响应 role="err" 视为失败：不产出 done 帧，
         # 由调用方跳过 assistant 持久化（避免半截答案或英文错误串写入会话）。
+        # replace_text：快照与已流式文本不一致时，下发替换帧让前端用权威全文覆盖
+        # 已显示文本（而非追加），避免 "ab" + "XY" 拼成 "abXY"。
         acc_text = ""
         seen_message_ids: set[str] = set()
         streamed_text_by_msg: dict[str, str] = {}
+        replace_text = ""
         turn_failed = False
         failure_message = ""
         async for resp in agent_runner.step_until_done(max_step=30):
@@ -921,15 +924,18 @@ async def run_web_agent_stream(context, tc: ToolContext, messages, chat_provider
                 msg_key = message_id or "__anonymous__"
                 sent_text = streamed_text_by_msg.get(msg_key, "")
                 if sent_text:
-                    missing = (
-                        full_text[len(sent_text) :]
-                        if full_text.startswith(sent_text)
-                        else full_text
-                    )
-                    if missing:
-                        acc_text += missing
-                        streamed_text_by_msg[msg_key] = sent_text + missing
-                        yield {"type": "delta", "text": missing}
+                    if full_text.startswith(sent_text):
+                        missing = full_text[len(sent_text) :]
+                        if missing:
+                            acc_text += missing
+                            streamed_text_by_msg[msg_key] = full_text
+                            yield {"type": "delta", "text": missing}
+                    elif full_text != sent_text:
+                        # 非前缀快照：权威全文与流式文本分叉，替换前端展示文本。
+                        replace_text = full_text
+                        acc_text += full_text[len(sent_text) :]
+                        streamed_text_by_msg[msg_key] = full_text
+                        yield {"type": "replace", "text": full_text}
                 else:
                     acc_text += full_text
                     streamed_text_by_msg[msg_key] = full_text
@@ -949,25 +955,40 @@ async def run_web_agent_stream(context, tc: ToolContext, messages, chat_provider
         if turn_failed or (
             llm_resp is not None and getattr(llm_resp, "role", "") == "err"
         ):
-            err_text = (
-                (llm_resp.completion_text if llm_resp is not None else "")
-                or failure_message
-                or "Agent 执行失败"
+            reason = (
+                getattr(llm_resp, "completion_text", "") if llm_resp is not None else ""
             )
-            yield {"type": "error", "message": err_text}
+            detail = reason or failure_message or ""
+            # 仅记录宿主原始错误到日志；前端展示本地化文案，不透传英文异常串。
+            logger.warning(
+                "agent: run_web_agent_stream 失败 (status=%s, role=%s): %s",
+                failure_message or "completed",
+                getattr(llm_resp, "role", None) if llm_resp is not None else None,
+                detail,
+            )
+            user_message = (
+                "模型调用失败，请稍后重试或更换模型。"
+                if "All chat models failed" in reason
+                else ""
+            )
+            yield {"type": "error", "message": user_message}
             return
 
         # 结束：优先用流式累积正文（覆盖多轮工具调用前的解释文本，保证与前端
         # 已渲染内容一致且会话持久化完整）；无正文时回退 final llm resp。
-        reply = acc_text or (
-            (llm_resp.completion_text if llm_resp is not None else "")
-            or "（未产生回复）"
+        reply = (
+            replace_text
+            or acc_text
+            or (
+                (llm_resp.completion_text if llm_resp is not None else "")
+                or "（未产生回复）"
+            )
         )
         yield {"type": "done", "reply": reply}
     except Exception as exc:  # noqa: BLE001 - 流式处理异常兜底，产出 error 帧结束
         logger.error("agent: run_web_agent_stream 异常: %s", exc)
         try:
-            yield {"type": "error", "message": str(exc)}
+            yield {"type": "error", "message": ""}
         except Exception:  # noqa: BLE001 - 极端情况下游已断开，静默结束
             logger.warning(
                 "agent: run_web_agent_stream 产出 error 帧失败（下游已断开）"

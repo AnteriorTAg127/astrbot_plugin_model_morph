@@ -707,6 +707,16 @@ async function postStreaming(body, text) {
         scheduleStreamRender();
     };
 
+    const handleReplace = (d) => {
+        if (streamDone) return;
+        const full = (d && typeof d.text === "string") ? d.text : "";
+        accText = full;
+        clearThinking();
+        if (streamThrottle.container !== msg) startStreamBubble(msg);
+        streamThrottle.pendingText = accText;
+        scheduleStreamRender();
+    };
+
     // 幽灵节点自愈：流式收尾时气泡已不在文档（流式中被 newConversation/deleteConversation
     // 或其它路径清空聊天区）→ 重建聊天区并重拉后端已写回的会话消息，避免回复在前端
     // 永久丢失。幂等：done 与 finish 双帧都会触发收尾，healed 保证只重建一次。
@@ -765,7 +775,9 @@ async function postStreaming(body, text) {
     const handleError = (errText) => {
         endStream();
         clearThinking();
-        const errTxt = errText || t(`${S}.stream_error`, "连接中断，请重试");
+        const errTxt = (typeof errText === "string" && errText.trim())
+            ? errText
+            : t(`${S}.stream_error`, "连接中断，请重试");
         if (!msg.isConnected) {
             // 幽灵节点：直接以 user + 错误气泡重建到当前 DOM（保持可见反馈，不丢上下文）。
             const bodyEl = document.getElementById("assistantBody");
@@ -790,6 +802,8 @@ async function postStreaming(body, text) {
                 if (data.conversation_id) currentCid = data.conversation_id;
             } else if (type === "delta") {
                 handleDelta(data);
+            } else if (type === "replace") {
+                handleReplace(data);
             } else if (type === "tool") {
                 if (data && (data.name || data.args)) {
                     showToolHint(data.name || "");

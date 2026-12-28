@@ -28,8 +28,8 @@
 
 ## 支持版本
 
-- **AstrBot >= 4.30.5, <5**（开发与验证基准：4.30.5）
-- 核心依赖官方接口：`@filter.on_waiting_llm_request` 事件钩子、`ProviderManager.set_provider(provider_id, CHAT_COMPLETION, umo)` 会话隔离机制（与 `/provider` 命令同款），以及 v4.30.0 引入的 `astrbot.core.session_overrides` / `astrbot.core.astr_agent_runtime.tool_executor`。由于模块级硬依赖这些 API，低于 4.30.5 的宿主无法通过版本校验，无旧版降级路径；全部兼容性封装位于 `scheduler/compat.py`。
+- **AstrBot >= 4.30.0, <5**（开发与验证基准：4.30.5）
+- 核心依赖官方接口：`@filter.on_waiting_llm_request` 事件钩子、`ProviderManager.set_provider(provider_id, CHAT_COMPLETION, umo)` 会话隔离机制（与 `/provider` 命令同款），以及 v4.30.0 引入的 `astrbot.core.session_overrides` / `astrbot.core.astr_agent_runtime.tool_executor` / `TurnStatus` 流式事件 API。真实 `v4.30.0` tag 已验证包含上述接口；低于 4.30.0 的宿主由版本校验拦截（已安装插件也会在导入时给出清晰的版本错误，而非 `ModuleNotFoundError`），无旧版降级路径；全部兼容性封装位于 `scheduler/compat.py`。
 
 ## 核心概念
 
@@ -228,3 +228,5 @@ CRUD）、引入写操作分级审批（查询/创建/启停自动执行，删�
 统一归入 [CHANGELOG.md](./CHANGELOG.md)；**v1.0.4** 修复 WebUI 新建规则/时间规则把
 空 id 入库导致无法删除、复制、编辑的一族数据完整性缺陷（更新载荷覆盖实体 id 的
 「改名换姓」、存量空 id 实体读时自愈），并为规则优先级做强类型校验。
+
+**v1.0.5** 适配 AstrBot v4.30.x：版本下限修正为 `>=4.30.0,<5`（旧版给出清晰版本错误）；Agent 运行时严格按 `agent.runtime == "astrbot"` 精确匹配；Web AI 助手 SSE 流正确识别 `MessageCompleted.status`（FAILED/CANCELLED）与 `role="err"` 并中止持久化，非前缀快照替换为权威文本避免重复下发，错误提示本地化并去重 error 帧。

@@ -1418,7 +1418,7 @@ async def _web_agent_task(
     消费 ``run_web_agent_stream`` 产出的事件帧并推入队列（由 SSE 生成器转发给客户端）；
     当收到 ``done`` 帧时，在**本任务内**把完整回复写回 ChatStore 并追发 ``finish`` 帧
     （含 conversation_id 与待应用 pending，与 POST 流程返回的 pending 保持一致）；
-    ``error`` 帧时不写半截 assistant，直接结束。
+    ``error`` 帧只入队一次、不写半截 assistant，直接结束。
 
     与 SSE 连接完全解耦：即便客户端中途断开，本任务也会自然跑完、写回 assistant 消息，
     并在结束时清理状态（``plugin._agent_task``，仅当仍指向本任务）。任务内部吞掉一切
@@ -1428,8 +1428,8 @@ async def _web_agent_task(
         async for ev in run_web_agent_stream(
             plugin.context, plugin.tool_ctx, history, pid
         ):
-            queue.put_nowait(ev)
             if ev.get("type") == "done":
+                queue.put_nowait(ev)
                 # 完整回复已产出，写回 assistant 消息（与 POST 流程一致）。
                 try:
                     plugin.chats.append_message(cid, "assistant", ev.get("reply", ""))
@@ -1446,7 +1446,15 @@ async def _web_agent_task(
                     }
                 )
             elif ev.get("type") == "error":
-                # 出错：不写半截 assistant，直接结束。
+                # 出错：不写半截 assistant，直接结束（error 帧已在上方入队一次）。
+                _audit(
+                    plugin,
+                    "agent_chat",
+                    cid,
+                    result="error",
+                    detail="Agent 流式生成失败",
+                )
+            else:
                 queue.put_nowait(ev)
     except Exception as exc:  # noqa: BLE001 - 任务异常兜底，产出 error 帧结束
         logger.exception("web.agent/chat/stream 后台任务异常")
@@ -1470,7 +1478,7 @@ async def _agent_chat_stream_gen(
 
     帧契约（与 ``scheduler.agent.run_web_agent_stream`` 产出的事件完全一致）：
     - ``meta``：会话元信息（conversation_id / title），本生成器首先发出；
-    - ``delta`` / ``tool``：透传后台任务转发的增量文本与工具提示帧；
+    - ``delta`` / ``replace`` / ``tool``：透传后台任务转发的增量文本、快照替换帧与工具提示帧；
     - ``done`` / ``finish``：后台任务在 ``done`` 时写回 assistant 并追发 ``finish``
       （本生成器仅转发，不负责写回——写回在后台任务内，保证断连也不丢）；
     - ``error``：流中出错（透传），直接结束。

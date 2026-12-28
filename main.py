@@ -17,28 +17,62 @@ import json
 from datetime import datetime
 from pathlib import Path
 
-from astrbot.api import logger
-from astrbot.api.event import AstrMessageEvent, filter
-from astrbot.api.star import Context, Star, register
-from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
+from packaging.specifiers import SpecifierSet
+from packaging.version import InvalidVersion, Version
+
+_MIN_ASTRBOT_VERSION = ">=4.30.0,<5"
+
+
+def _check_astrbot_version() -> None:
+    """Fail fast with a clear version error before on_old_host first imports v4.30 APIs.
+
+    AstrBot imports plugins before checking ``astrbot_version`` metadata. Checking here
+    before any ``astrbot.api`` import ensures hosts older than v4.30.0 report an upgrade
+    message instead of ``ModuleNotFoundError: astrbot.core.session_overrides``.
+    """
+    import astrbot
+
+    try:
+        current = Version(str(astrbot.__version__).lstrip("v"))
+    except InvalidVersion as exc:
+        raise RuntimeError(
+            f"astrbot_plugin_model_morph requires AstrBot {_MIN_ASTRBOT_VERSION}; "
+            f"could not parse running version {astrbot.__version__!r}"
+        ) from exc
+    if current not in SpecifierSet(_MIN_ASTRBOT_VERSION):
+        raise RuntimeError(
+            f"astrbot_plugin_model_morph requires AstrBot {_MIN_ASTRBOT_VERSION}, "
+            f"but running version is {astrbot.__version__}. "
+            "Please upgrade AstrBot to v4.30.0 or newer."
+        )
+
+
+_check_astrbot_version()
+
+from astrbot.api import logger  # noqa: E402 - 版本检查必须先于 astrbot.api 导入
+from astrbot.api.event import AstrMessageEvent, filter  # noqa: E402
+from astrbot.api.star import Context, Star, register  # noqa: E402
+from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path  # noqa: E402
 
 # 注意：AstrBot 以包形式加载插件（data.plugins.astrbot_plugin_model_morph），
 # 插件目录不在 sys.path 上，因此包内导入必须使用相对导入。
-from .scheduler import agent_tools
-from .scheduler import compat
-from .scheduler.agent import ModelMorphConfigAgentTool
-from .scheduler.agent_tools import ToolContext
-from .scheduler.audit import AuditLog
-from .scheduler.chat_store import ChatStore
-from .scheduler.engine import SchedulerEngine
-from .scheduler.groups import ModelGroupManager
-from .scheduler.lifecycle import LifecycleEngine
-from .scheduler.lifecycle import should_trigger_compression as _should_compression
-from .scheduler.logs import SchedulerLog
-from .scheduler.persistence import ConfigStore
-from .scheduler.rules import RuleEngine
-from .scheduler.state import SessionStateStore
-from .scheduler.temporal import TemporalEngine
+from .scheduler import agent_tools  # noqa: E402 - 版本校验需先于 v4.30 API 导入
+from .scheduler import compat  # noqa: E402
+from .scheduler.agent import ModelMorphConfigAgentTool  # noqa: E402
+from .scheduler.agent_tools import ToolContext  # noqa: E402
+from .scheduler.audit import AuditLog  # noqa: E402
+from .scheduler.chat_store import ChatStore  # noqa: E402
+from .scheduler.engine import SchedulerEngine  # noqa: E402
+from .scheduler.groups import ModelGroupManager  # noqa: E402
+from .scheduler.lifecycle import LifecycleEngine  # noqa: E402
+from .scheduler.lifecycle import (  # noqa: E402
+    should_trigger_compression as _should_compression,
+)
+from .scheduler.logs import SchedulerLog  # noqa: E402
+from .scheduler.persistence import ConfigStore  # noqa: E402
+from .scheduler.rules import RuleEngine  # noqa: E402
+from .scheduler.state import SessionStateStore  # noqa: E402
+from .scheduler.temporal import TemporalEngine  # noqa: E402
 
 # 状态持久化间隔（秒）。
 _STATE_PERSIST_INTERVAL = 300
@@ -57,7 +91,7 @@ except Exception:  # noqa: BLE001
     "astrbot_plugin_model_morph",
     "ModelMorph",
     "模型自动调度器：按时间/会话/规则自动切换 LLM Provider",
-    "1.0.4",
+    "1.0.5",
 )
 class ModelMorph(Star):
     """模型自动调度器：按会话（UMO）隔离地自动切换聊天 Provider。

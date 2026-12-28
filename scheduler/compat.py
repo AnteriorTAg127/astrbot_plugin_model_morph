@@ -5,6 +5,8 @@
 使用的稳定接口：引擎通过注入的 ``RuntimeAdapter`` 访问运行时，从而保持纯逻辑可离线测试。
 
 所有对外函数均为「安全函数」：内部 try/except 兜底，任何异常都返回安全默认值，不向外抛出。
+v4.30.0+ 的 session_overrides 模块仅在真正需要时延迟导入；旧版宿主在插件 import 阶段
+不会先触发 ModuleNotFoundError，而由 main.py 的版本检查给出清晰升级提示。
 """
 
 from __future__ import annotations
@@ -14,7 +16,15 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from astrbot.core.provider.entities import ProviderType
-from astrbot.core.session_overrides import PROVIDER_PATHS, get_overrides
+
+try:
+    from astrbot.core.session_overrides import PROVIDER_PATHS, get_overrides
+except ImportError as exc:  # pragma: no cover - 旧版宿主先 import 后校验版本
+    PROVIDER_PATHS = {}
+    get_overrides = None
+    _SESSION_OVERRIDES_IMPORT_ERROR = exc
+else:
+    _SESSION_OVERRIDES_IMPORT_ERROR = None
 
 logger = logging.getLogger("astrbot_plugin_model_morph")
 
@@ -284,6 +294,11 @@ async def get_session_provider_preference(context, umo: str) -> str | None:
     Returns:
         会话级 Provider id；无偏好 / 读取异常返回 None（不抛出）。
     """
+    if get_overrides is None:
+        raise RuntimeError(
+            "astrbot_plugin_model_morph requires AstrBot >=4.30.0,<5 "
+            "(astrbot.core.session_overrides is unavailable); please upgrade AstrBot."
+        ) from _SESSION_OVERRIDES_IMPORT_ERROR
     try:
         overrides = await get_overrides(umo)
         value = overrides.get(PROVIDER_PATHS["chat_completion"])
